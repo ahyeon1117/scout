@@ -1,0 +1,220 @@
+name: Release (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (Installer + Portable ZIP)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Build Windows Installer (Inno Setup) & Portable ZIP
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 1) Portable ZIP
+          $stage = "dist/scout-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/scout.exe $stage/
+          Copy-Item target/release/scout-cli.exe $stage/
+          Copy-Item README.md $stage/README.txt
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/scout-$tag-windows-x64.zip" -CompressionLevel Optimal
+
+          # 2) Inno Setup Installer (.exe)
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if ($iscc) {
+            & $iscc "/DAppVersion=$ver" packaging/windows/scout.iss
+          } else {
+            Write-Warning "ISCC not found; skipping Windows installer .exe"
+          }
+
+          Get-ChildItem dist/*.exe, dist/*.zip | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  build-macos:
+    name: macOS (${{ matrix.arch }}) DMG + TAR.GZ
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (native arm64)
+        if: matrix.arch == 'arm64'
+        run: cargo test
+
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Scout.app, DMG, and TAR.GZ
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          ARCH="${{ matrix.arch }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+
+          mkdir -p dist
+
+          # Generate macOS .icns from assets/scout-256.png
+          ICONSET="dist/Scout.iconset"
+          mkdir -p "$ICONSET"
+          sips -z 16 16     assets/scout-256.png --out "$ICONSET/icon_16x16.png" >/dev/null
+          sips -z 32 32     assets/scout-256.png --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     assets/scout-256.png --out "$ICONSET/icon_32x32.png" >/dev/null
+          sips -z 64 64     assets/scout-256.png --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   assets/scout-256.png --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256   assets/scout-256.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   assets/scout-256.png --out "$ICONSET/icon_256x256.png" >/dev/null
+          cp assets/scout-256.png "$ICONSET/icon_256x256@2x.png"
+          iconutil -c icns "$ICONSET" -o dist/Scout.icns
+
+          # Build Scout.app bundle
+          APP_DIR="dist/dmg-stage/Scout.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp "$BIN_DIR/scout" "$APP_DIR/Contents/MacOS/scout"
+          cp "$BIN_DIR/scout-cli" "$APP_DIR/Contents/MacOS/scout-cli"
+          chmod +x "$APP_DIR/Contents/MacOS/scout" "$APP_DIR/Contents/MacOS/scout-cli"
+          cp dist/Scout.icns "$APP_DIR/Contents/Resources/Scout.icns"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Scout</string>
+            <key>CFBundleDisplayName</key>
+            <string>Scout</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.ahyeon1117.scout</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>scout</string>
+            <key>CFBundleIconFile</key>
+            <string>Scout</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so macOS doesn't treat the bundle as corrupted
+          codesign --force --deep --sign - "$APP_DIR"
+
+          # Create drag-to-Applications DMG
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create \
+            -volname "Scout ${TAG}" \
+            -srcfolder dist/dmg-stage \
+            -ov -format UDZO \
+            "dist/Scout-${TAG}-macos-${ARCH}.dmg"
+
+          # Also package portable tar.gz
+          tar -czf "dist/scout-${TAG}-macos-${ARCH}.tar.gz" -C "$BIN_DIR" scout scout-cli
+
+          ls -lh dist/*.dmg dist/*.tar.gz
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Scout ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## 다운로드 (설치 파일 & 포터블)
+
+            | 플랫폼 | 설치 파일 (권장) | 포터블 (무설치) |
+            | --- | --- | --- |
+            | **Windows (x64)** | `Scout-Setup-*-windows-x64.exe` | `scout-*-windows-x64.zip` |
+            | **macOS (Apple Silicon / M1~M4)** | `Scout-*-macos-arm64.dmg` | `scout-*-macos-arm64.tar.gz` |
+            | **macOS (Intel)** | `Scout-*-macos-x64.dmg` | `scout-*-macos-x64.tar.gz` |
+
+            ### 처음 실행 시 보안 안내
+            - **Windows**: 미서명 개인 배포 앱이라 SmartScreen 경고("Windows의 PC 보호")가 뜰 수 있습니다. `[추가 정보] → [실행]`을 눌러 실행하세요.
+            - **macOS**: Apple 공증 미적용 앱이므로 최초 실행 시 `시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기` 또는 터미널에서 `xattr -cr /Applications/Scout.app` 실행 후 열어주세요.
+          files: release-assets/*
