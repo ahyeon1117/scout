@@ -558,7 +558,7 @@ where
         .store(size_candidates.len() as u64, Ordering::Relaxed);
     progress.hashed.store(0, Ordering::Relaxed);
 
-    let quick_hashed: Vec<((u64, [u8; 32]), Option<(u32, u64)>, NodeId)> = size_candidates
+    let quick_hashed: Vec<((u64, [u8; 32]), Option<(u64, u64)>, NodeId)> = size_candidates
         .into_par_iter()
         .filter_map(|(sz, id)| {
             if progress.is_cancelled() {
@@ -576,7 +576,7 @@ where
         return false;
     }
 
-    let mut by_quick: HashMap<(u64, [u8; 32]), Vec<(Option<(u32, u64)>, NodeId)>> = HashMap::new();
+    let mut by_quick: HashMap<(u64, [u8; 32]), Vec<(Option<(u64, u64)>, NodeId)>> = HashMap::new();
     for (key, phys_id, id) in quick_hashed {
         by_quick.entry(key).or_default().push((phys_id, id));
     }
@@ -586,7 +586,7 @@ where
     let mut candidate_buckets: Vec<(u64, u64, Vec<NodeId>)> = by_quick
         .into_iter()
         .filter_map(|((sz, _), entries)| {
-            let mut seen_phys: HashSet<(u32, u64)> = HashSet::new();
+            let mut seen_phys: HashSet<(u64, u64)> = HashSet::new();
             let mut unique_ids = Vec::with_capacity(entries.len());
             for (phys, id) in entries {
                 if let Some(pk) = phys {
@@ -681,7 +681,7 @@ where
 }
 
 #[cfg(target_os = "windows")]
-fn physical_file_key(file: &File) -> Option<(u32, u64)> {
+fn physical_file_key(file: &File) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -691,18 +691,24 @@ fn physical_file_key(file: &File) -> Option<(u32, u64)> {
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
     if ok != 0 {
         let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-        Some((info.dwVolumeSerialNumber, idx))
+        Some((info.dwVolumeSerialNumber as u64, idx))
     } else {
         None
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn physical_file_key(_file: &File) -> Option<(u32, u64)> {
+#[cfg(unix)]
+fn physical_file_key(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn physical_file_key(_file: &File) -> Option<(u64, u64)> {
     None
 }
 
-fn quick_hash_file(path: &std::path::Path, size: u64) -> io::Result<([u8; 32], Option<(u32, u64)>)> {
+fn quick_hash_file(path: &std::path::Path, size: u64) -> io::Result<([u8; 32], Option<(u64, u64)>)> {
     let mut f = File::open(path)?;
     let phys_key = physical_file_key(&f);
     let mut hasher = Sha256::new();
